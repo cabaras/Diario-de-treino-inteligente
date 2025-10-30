@@ -1,0 +1,756 @@
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, doc, onSnapshot, collection, query, orderBy, addDoc, getDocs, setLogLevel } from 'firebase/firestore';
+import { Clipboard, Share2, CornerUpLeft, ChevronRight, CheckCircle, Clock, Plus, Trash2, Edit2, Play, LayoutList } from 'lucide-react';
+
+// Variáveis globais de ambiente (disponíveis no Canvas)
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+// Configuração do Firestore: Nível de log para debug
+setLogLevel('debug');
+
+// --- CONSTANTES DE DADOS E ESTRUTURA ---
+
+// Mapeamento das divisões e seus componentes de treino
+const DivisionMap = {
+    'Full Body': ['A - Full Body'],
+    'AB': ['A - Superiores', 'B - Inferiores'],
+    'ABC': ['A - Empurra', 'B - Puxa', 'C - Pernas'],
+    'ABCD': ['A - Empurra', 'B - Puxa', 'C - Pernas', 'D - Ombros'],
+    'ABCDE': ['A - Peito', 'B - Costas', 'C - Pernas', 'D - Ombros', 'E - Braços'],
+};
+
+// Lista completa de exercícios com seus grupos musculares primários para sugestão
+const AllExercises = [
+    // Pernas
+    { name: 'Panturrilha banco', groups: ['Pernas', 'Inferiores'] },
+    { name: 'Panturrilha Smith', groups: ['Pernas', 'Inferiores'] },
+    { name: 'Agachamento livre', groups: ['Pernas', 'Inferiores'] },
+    { name: 'Legpress', groups: ['Pernas', 'Inferiores'] },
+    { name: 'Extensora', groups: ['Pernas', 'Inferiores'] },
+    { name: 'Flexora', groups: ['Pernas', 'Inferiores'] },
+    { name: 'Stiff', groups: ['Pernas', 'Inferiores'] },
+    { name: 'Passada', groups: ['Pernas', 'Inferiores'] },
+    // Peito
+    { name: 'Supino Reto Barra', groups: ['Peito', 'Superiores', 'Empurra'] },
+    { name: 'Supino Inclinado Barra', groups: ['Peito', 'Superiores', 'Empurra'] },
+    { name: 'Supino Declinado Barra', groups: ['Peito', 'Superiores', 'Empurra'] },
+    { name: 'Crucifixo CrossOver', groups: ['Peito', 'Superiores', 'Empurra'] },
+    { name: 'Paralela', groups: ['Peito', 'Superiores', 'Empurra'] },
+    { name: 'Crucifixo halteres', groups: ['Peito', 'Superiores', 'Empurra'] },
+    { name: 'Pullover', groups: ['Peito', 'Superiores', 'Empurra', 'Costas'] },
+    // Costas
+    { name: 'Remada Cavalinho', groups: ['Costas', 'Posteriores', 'Puxa'] },
+    { name: 'Remada Curvada', groups: ['Costas', 'Posteriores', 'Puxa'] },
+    { name: 'Remada Serrote', groups: ['Costas', 'Posteriores', 'Puxa'] },
+    { name: 'Remada Baixa', groups: ['Costas', 'Posteriores', 'Puxa'] },
+    { name: 'Puxada alta', groups: ['Costas', 'Posteriores', 'Puxa'] },
+    { name: 'Puxada alta neutra', groups: ['Costas', 'Posteriores', 'Puxa'] },
+    { name: 'Pulldown', groups: ['Costas', 'Posteriores', 'Puxa'] },
+    // Braços
+    { name: 'Francês polia', groups: ['Braços', 'Triceps', 'Empurra'] },
+    { name: 'Testa Polia', groups: ['Braços', 'Triceps', 'Empurra'] },
+    { name: 'Corda Polia', groups: ['Braços', 'Triceps', 'Empurra'] },
+    { name: 'Tríceps press polia', groups: ['Braços', 'Triceps', 'Empurra'] },
+    { name: 'Rosca direta', groups: ['Braços', 'Biceps', 'Puxa'] },
+    { name: 'Rosca alternada', groups: ['Braços', 'Biceps', 'Puxa'] },
+    { name: 'Rosca concentrada', groups: ['Braços', 'Biceps', 'Puxa'] },
+    // Ombros
+    { name: 'Desenvolvimento', groups: ['Ombros', 'Superiores', 'Empurra'] },
+    { name: 'Elevação lateral', groups: ['Ombros', 'Superiores', 'Empurra'] },
+    { name: 'Elevação frontal', groups: ['Ombros', 'Superiores', 'Empurra'] },
+    { name: 'Posterior com halter', groups: ['Ombros', 'Posteriores'] },
+    { name: 'Posterior máquina', groups: ['Ombros', 'Posteriores'] },
+    { name: 'Encolhimento com halteres', groups: ['Ombros', 'Superiores'] },
+];
+
+/**
+ * Mapeia a parte da divisão para o grupo muscular primário sugerido.
+ * @param {string} divisionPart - Ex: 'A - Empurra'
+ * @param {string} divisionType - Ex: 'ABC'
+ * @returns {string[]} Lista de grupos sugeridos.
+ */
+const getSuggestedGroups = (divisionPart, divisionType) => {
+    const part = divisionPart.split(' - ')[1];
+    if (divisionType === 'Full Body') return ['Pernas', 'Peito', 'Costas', 'Ombros', 'Triceps', 'Biceps'];
+    if (divisionType === 'AB') {
+        if (part === 'Superiores') return ['Peito', 'Costas', 'Ombros', 'Triceps', 'Biceps'];
+        if (part === 'Inferiores') return ['Pernas'];
+    }
+    if (part === 'Empurra') return ['Peito', 'Triceps'];
+    if (part === 'Puxa') return ['Costas', 'Biceps'];
+    if (part === 'Pernas') return ['Pernas'];
+    if (part === 'Ombros') return ['Ombros'];
+    if (part === 'Peito') return ['Peito'];
+    if (part === 'Costas') return ['Costas'];
+    if (part === 'Braços') return ['Triceps', 'Biceps'];
+    return [];
+};
+
+// Função para formatar o relatório de treino
+const formatWorkoutReport = (workout) => {
+    let report = `Relatório de Treino - ${workout.date}\n`;
+    report += `Divisão: ${workout.divisionType}\n`;
+    report += '------------------------------------------\n';
+    
+    // Mapeia e agrupa as séries por Divisão/Exercício
+    const groupedData = workout.log.reduce((acc, series) => {
+        const key = `${series.divisionPart} - ${series.exerciseName}`;
+        if (!acc[key]) acc[key] = [];
+        acc[key].push(series);
+        return acc;
+    }, {});
+
+    for (const key in groupedData) {
+        report += `\n** ${key} **\n`;
+        groupedData[key].forEach(series => {
+            report += `Série ${series.seriesNum}: ${series.weight}kg x ${series.reps} repetições\n`;
+        });
+    }
+
+    return report;
+};
+
+
+// --- COMPONENTE PRINCIPAL APP ---
+
+const App = () => {
+    // --- ESTADO GERAL DO APP ---
+    const [screen, setScreen] = useState('division_selection'); // 'division_selection', 'exercise_setup', 'workout_execution', 'history', 'history_detail'
+    const [selectedDivisionType, setSelectedDivisionType] = useState(null);
+    const [selectedExercises, setSelectedExercises] = useState({}); // { 'A - Superiores': ['Supino Reto Barra', ...], ... }
+    const [workoutLog, setWorkoutLog] = useState([]); // Log de séries da sessão atual
+
+    // --- ESTADO DO FIREBASE/AUTENTICAÇÃO ---
+    const [db, setDb] = useState(null);
+    const [auth, setAuth] = useState(null);
+    const [userId, setUserId] = useState(null);
+    const [isAuthReady, setIsAuthReady] = useState(false);
+    const [history, setHistory] = useState([]);
+    const [loading, setLoading] = useState(false);
+
+    // --- ESTADO DE EXECUÇÃO DO TREINO ---
+    const [currentDivisionIndex, setCurrentDivisionIndex] = useState(0);
+    const [currentExerciseIndex, setCurrentExerciseIndex] = useState(0);
+    const [currentSeriesNum, setCurrentSeriesNum] = useState(1);
+    const [currentReps, setCurrentReps] = useState(10);
+    const [currentWeight, setCurrentWeight] = useState(40);
+    const [currentHistoryWorkout, setCurrentHistoryWorkout] = useState(null);
+
+    // --- ESTADO DO MODAL ---
+    const [modalOpen, setModalOpen] = useState(false);
+    const [modalTitle, setModalTitle] = useState('');
+    const [modalContent, setModalContent] = useState(null);
+
+    // --- FIREBASE INICIALIZAÇÃO E AUTENTICAÇÃO ---
+    useEffect(() => {
+        if (Object.keys(firebaseConfig).length === 0) {
+            console.error("Firebase config is missing.");
+            return;
+        }
+
+        try {
+            const app = initializeApp(firebaseConfig);
+            const firestore = getFirestore(app);
+            const authentication = getAuth(app);
+            setDb(firestore);
+            setAuth(authentication);
+
+            // Listener de estado de autenticação
+            const unsubscribe = onAuthStateChanged(authentication, (user) => {
+                if (user) {
+                    setUserId(user.uid);
+                } else {
+                    // Tenta autenticar via token ou anonimamente
+                    if (initialAuthToken) {
+                        signInWithCustomToken(authentication, initialAuthToken)
+                            .catch(err => {
+                                console.error("Custom token sign-in failed, signing in anonymously:", err);
+                                signInAnonymously(authentication);
+                            });
+                    } else {
+                        signInAnonymously(authentication);
+                    }
+                }
+                setIsAuthReady(true);
+            });
+            return () => unsubscribe();
+        } catch (e) {
+            console.error("Firebase initialization failed:", e);
+        }
+    }, []);
+
+    // --- CARREGAMENTO DE HISTÓRICO (onSnapshot) ---
+    useEffect(() => {
+        if (!db || !userId || !isAuthReady) return;
+
+        const workoutsCollectionRef = collection(db, 'artifacts', appId, 'users', userId, 'workouts');
+        // Ordena por timestamp para mostrar o mais recente primeiro (simulação, não vou usar orderBy real para evitar erros de índice)
+        // const q = query(workoutsCollectionRef, orderBy('timestamp', 'desc'));
+
+        const unsubscribe = onSnapshot(workoutsCollectionRef, (snapshot) => {
+            const loadedHistory = snapshot.docs.map(doc => ({
+                id: doc.id,
+                ...doc.data()
+            })).sort((a, b) => b.timestamp - a.timestamp); // Ordenação em memória
+            setHistory(loadedHistory);
+        }, (error) => {
+            console.error("Error fetching history:", error);
+        });
+
+        return () => unsubscribe();
+    }, [db, userId, isAuthReady]);
+
+    // --- FUNÇÕES DE NAVEGAÇÃO E ESTADO ---
+
+    const handleDivisionSelect = (division) => {
+        setSelectedDivisionType(division);
+
+        // Gera a estrutura inicial de exercícios sugeridos
+        const divisions = DivisionMap[division];
+        const initialExercises = divisions.reduce((acc, part) => {
+            const suggestedGroups = getSuggestedGroups(part, division);
+            const suggestedExercises = AllExercises
+                .filter(ex => ex.groups.some(group => suggestedGroups.includes(group)))
+                .map(ex => ex.name);
+            acc[part] = Array.from(new Set(suggestedExercises)); // Garante exercícios únicos
+            return acc;
+        }, {});
+
+        setSelectedExercises(initialExercises);
+        setScreen('exercise_setup');
+    };
+
+    const startWorkout = () => {
+        setCurrentDivisionIndex(0);
+        setCurrentExerciseIndex(0);
+        setCurrentSeriesNum(1);
+        setCurrentReps(10);
+        setCurrentWeight(40);
+        setWorkoutLog([]);
+        setScreen('workout_execution');
+    };
+
+    const currentDivisionPart = useMemo(() => {
+        if (!selectedDivisionType) return null;
+        return DivisionMap[selectedDivisionType][currentDivisionIndex];
+    }, [selectedDivisionType, currentDivisionIndex]);
+
+    const currentExerciseName = useMemo(() => {
+        if (!currentDivisionPart || !selectedExercises[currentDivisionPart]) return null;
+        return selectedExercises[currentDivisionPart][currentExerciseIndex];
+    }, [currentDivisionPart, selectedExercises, currentExerciseIndex]);
+
+    const allDivisions = useMemo(() => selectedDivisionType ? DivisionMap[selectedDivisionType] : [], [selectedDivisionType]);
+
+    // --- LOGICA DA EXECUÇÃO DO TREINO ---
+
+    const handleNextSeries = () => {
+        if (!currentDivisionPart || !currentExerciseName) return;
+
+        // 1. Loga a série atual
+        const newSeries = {
+            date: new Date().toLocaleDateString('pt-BR'),
+            timestamp: Date.now(),
+            divisionType: selectedDivisionType,
+            divisionPart: currentDivisionPart,
+            exerciseName: currentExerciseName,
+            seriesNum: currentSeriesNum,
+            reps: parseInt(currentReps, 10),
+            weight: parseFloat(currentWeight),
+        };
+        setWorkoutLog(prev => [...prev, newSeries]);
+
+        // 2. Incrementa o número da série
+        setCurrentSeriesNum(prev => prev + 1);
+
+        // 3. Reseta peso/reps para sugestão (pode ser o último valor)
+        // Mantém o valor atual para repetição fácil
+    };
+
+    const handleNextExercise = () => {
+        if (!currentDivisionPart) return;
+
+        const exercisesInPart = selectedExercises[currentDivisionPart] || [];
+        const nextIndex = currentExerciseIndex + 1;
+
+        if (nextIndex < exercisesInPart.length) {
+            // Vai para o próximo exercício na parte atual
+            setCurrentExerciseIndex(nextIndex);
+            setCurrentSeriesNum(1); // Reinicia série
+        } else {
+            // Vai para o próximo músculo/divisão
+            handleNextDivision();
+        }
+    };
+
+    const handleNextDivision = () => {
+        const nextDivisionIndex = currentDivisionIndex + 1;
+        if (nextDivisionIndex < allDivisions.length) {
+            // Vai para a próxima parte da divisão (B, C, etc.)
+            setCurrentDivisionIndex(nextDivisionIndex);
+            setCurrentExerciseIndex(0); // Volta ao primeiro exercício da nova parte
+            setCurrentSeriesNum(1);
+        } else {
+            // Treino concluído!
+            handleFinishWorkout();
+        }
+    };
+
+    const handleFinishWorkout = async () => {
+        setLoading(true);
+        if (workoutLog.length === 0) {
+            setModalTitle('Atenção');
+            setModalContent(<p>O treino não contém séries registradas. Conclua pelo menos uma série para salvar o treino.</p>);
+            setModalOpen(true);
+            setScreen('division_selection');
+            setLoading(false);
+            return;
+        }
+
+        try {
+            const newWorkout = {
+                date: new Date().toLocaleDateString('pt-BR'),
+                timestamp: Date.now(),
+                divisionType: selectedDivisionType,
+                log: workoutLog,
+            };
+
+            const workoutsCollectionRef = collection(db, 'artifacts', appId, 'users', userId, 'workouts');
+            await addDoc(workoutsCollectionRef, newWorkout);
+
+            setModalTitle('Sucesso!');
+            setModalContent(<p>Treino de **{selectedDivisionType}** concluído e salvo no histórico!</p>);
+            setModalOpen(true);
+
+            // Reseta e volta
+            setSelectedDivisionType(null);
+            setSelectedExercises({});
+            setWorkoutLog([]);
+            setScreen('history');
+        } catch (e) {
+            console.error("Error saving workout:", e);
+            setModalTitle('Erro ao Salvar');
+            setModalContent(<p>Houve um erro ao salvar o treino. Tente novamente.</p>);
+            setModalOpen(true);
+        } finally {
+            setLoading(false);
+        }
+    };
+    
+    // --- LÓGICA DE COMPARTILHAMENTO ---
+    const openShareModal = (workout) => {
+        const report = formatWorkoutReport(workout);
+        setCurrentHistoryWorkout(workout);
+
+        const ShareComponent = () => (
+            <div className="space-y-4 p-4">
+                <p className="text-sm font-semibold">Selecione uma opção de compartilhamento:</p>
+                <textarea
+                    readOnly
+                    value={report}
+                    rows={10}
+                    className="w-full p-2 border border-gray-300 rounded-lg text-sm bg-gray-50 font-mono resize-none"
+                    onClick={(e) => e.target.select()}
+                />
+                <div className="flex space-x-2">
+                    <button
+                        onClick={() => {
+                            // Usa o método antigo para máxima compatibilidade em iframes
+                            const tempInput = document.createElement('textarea');
+                            tempInput.value = report;
+                            document.body.appendChild(tempInput);
+                            tempInput.select();
+                            document.execCommand('copy');
+                            document.body.removeChild(tempInput);
+                            setModalTitle('Copiado!');
+                            setModalContent(<p>Relatório de treino copiado para a área de transferência!</p>);
+                        }}
+                        className="flex-1 bg-sky-500 hover:bg-sky-600 text-white font-bold py-2 px-4 rounded-xl shadow-lg transition duration-200 flex items-center justify-center"
+                    >
+                        <Clipboard className="w-5 h-5 mr-2" /> Copiar Texto
+                    </button>
+                    {/* Não é possível simular o encaminhamento nativo, mas podemos focar no copiar */}
+                </div>
+            </div>
+        );
+        
+        setModalTitle('Compartilhar Treino');
+        setModalContent(<ShareComponent />);
+        setModalOpen(true);
+    };
+
+
+    // --- TELAS/COMPONENTES DE RENDERIZAÇÃO ---
+
+    const renderModal = () => {
+        if (!modalOpen) return null;
+
+        return (
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-gray-900 bg-opacity-75 p-4">
+                <div className="bg-white rounded-xl shadow-2xl w-full max-w-md">
+                    <div className="p-4 border-b">
+                        <h3 className="text-xl font-bold text-gray-800">{modalTitle}</h3>
+                    </div>
+                    <div className="p-4">
+                        {modalContent}
+                    </div>
+                    <div className="p-4 border-t flex justify-end">
+                        <button
+                            onClick={() => setModalOpen(false)}
+                            className="bg-gray-200 hover:bg-gray-300 text-gray-800 font-semibold py-2 px-4 rounded-xl transition"
+                        >
+                            Fechar
+                        </button>
+                    </div>
+                </div>
+            </div>
+        );
+    };
+
+    const renderHeader = (title) => (
+        <header className="bg-gray-800 text-white p-4 shadow-lg flex items-center justify-between sticky top-0 z-10 rounded-b-xl">
+            <div className="flex items-center">
+                {(screen !== 'division_selection' && screen !== 'history') && (
+                    <button onClick={() => setScreen('division_selection')} className="p-2 mr-2 rounded-full hover:bg-gray-700 transition">
+                        <CornerUpLeft className="w-5 h-5" />
+                    </button>
+                )}
+                <h1 className="text-xl font-extrabold">{title}</h1>
+            </div>
+            <div className="flex items-center space-x-3">
+                {userId && <span className="text-xs text-gray-400 truncate hidden sm:inline">ID: {userId}</span>}
+                <button onClick={() => setScreen('history')} className="p-2 rounded-full bg-gray-700 hover:bg-gray-600 transition">
+                    <Clock className="w-5 h-5" />
+                </button>
+            </div>
+        </header>
+    );
+
+    // --- TELA 1: SELEÇÃO DE DIVISÃO ---
+    const renderDivisionSelection = () => (
+        <div className="p-4 space-y-4">
+            <h2 className="text-2xl font-semibold text-gray-800 mb-6">Escolha a Divisão de Treino</h2>
+            {Object.keys(DivisionMap).map(division => (
+                <button
+                    key={division}
+                    onClick={() => handleDivisionSelect(division)}
+                    className="w-full text-left p-4 bg-white border border-gray-200 rounded-xl shadow-md hover:shadow-lg transition duration-150 flex justify-between items-center"
+                >
+                    <span className="font-medium text-lg">{division}</span>
+                    <ChevronRight className="w-5 h-5 text-gray-500" />
+                </button>
+            ))}
+        </div>
+    );
+
+    // --- TELA 2: CONFIGURAÇÃO DE EXERCÍCIOS ---
+    const renderExerciseSetup = () => {
+        if (!selectedDivisionType) return <p className="p-4 text-center">Nenhuma divisão selecionada.</p>;
+
+        const divisions = DivisionMap[selectedDivisionType];
+
+        const handleAddExercise = (part) => {
+            const allAvailable = AllExercises.map(ex => ex.name);
+            const availableToAdd = allAvailable.filter(name => !(selectedExercises[part] || []).includes(name));
+
+            setModalTitle(`Adicionar Exercício em ${part.split(' - ')[0]}`);
+            setModalContent(
+                <div className="space-y-3 max-h-96 overflow-y-auto">
+                    {availableToAdd.map(exerciseName => (
+                        <button
+                            key={exerciseName}
+                            onClick={() => {
+                                setSelectedExercises(prev => ({
+                                    ...prev,
+                                    [part]: [...(prev[part] || []), exerciseName],
+                                }));
+                                setModalOpen(false);
+                            }}
+                            className="w-full text-left p-3 border border-gray-100 rounded-lg hover:bg-green-50 transition flex justify-between items-center"
+                        >
+                            {exerciseName} <Plus className="w-4 h-4 text-green-600" />
+                        </button>
+                    ))}
+                    {availableToAdd.length === 0 && <p className="text-center text-gray-500">Todos os exercícios já foram adicionados.</p>}
+                </div>
+            );
+            setModalOpen(true);
+        };
+
+        const handleRemoveExercise = (part, exerciseName) => {
+            setSelectedExercises(prev => ({
+                ...prev,
+                [part]: prev[part].filter(name => name !== exerciseName),
+            }));
+        };
+
+        return (
+            <div className="p-4 space-y-6">
+                <h2 className="text-2xl font-bold text-gray-800">Configurar {selectedDivisionType}</h2>
+
+                {divisions.map(part => (
+                    <div key={part} className="bg-white p-4 rounded-xl shadow-md border-t-4 border-blue-500">
+                        <div className="flex justify-between items-center mb-3">
+                            <h3 className="text-xl font-semibold text-gray-700">{part}</h3>
+                            <button
+                                onClick={() => handleAddExercise(part)}
+                                className="text-sm flex items-center text-blue-600 hover:text-blue-800 transition p-2 rounded-full hover:bg-blue-50"
+                            >
+                                <Plus className="w-4 h-4 mr-1" /> Adicionar
+                            </button>
+                        </div>
+
+                        <ul className="space-y-2">
+                            {(selectedExercises[part] || []).map(exerciseName => (
+                                <li key={exerciseName} className="flex justify-between items-center p-2 bg-gray-50 border border-gray-200 rounded-lg text-sm">
+                                    <span>{exerciseName}</span>
+                                    <button
+                                        onClick={() => handleRemoveExercise(part, exerciseName)}
+                                        className="p-1 text-red-500 hover:text-red-700 transition"
+                                    >
+                                        <Trash2 className="w-4 h-4" />
+                                    </button>
+                                </li>
+                            ))}
+                            {(selectedExercises[part] || []).length === 0 && (
+                                <p className="text-gray-500 text-sm italic">Nenhum exercício adicionado. Adicione um para começar!</p>
+                            )}
+                        </ul>
+                    </div>
+                ))}
+                
+                <button
+                    onClick={startWorkout}
+                    disabled={divisions.some(part => (selectedExercises[part] || []).length === 0) || loading}
+                    className="w-full bg-green-500 disabled:bg-green-300 hover:bg-green-600 text-white font-extrabold py-3 rounded-xl shadow-lg transition duration-200 flex items-center justify-center text-lg"
+                >
+                    {loading ? 'Preparando...' : <><Play className="w-5 h-5 mr-2" /> Iniciar Treino</>}
+                </button>
+            </div>
+        );
+    };
+
+    // --- TELA 3: EXECUÇÃO DO TREINO ---
+    const renderWorkoutExecution = () => {
+        const totalDivisions = allDivisions.length;
+        const totalExercises = selectedExercises[currentDivisionPart]?.length || 0;
+        const currentSeriesCount = workoutLog.filter(s => 
+            s.divisionPart === currentDivisionPart && s.exerciseName === currentExerciseName
+        ).length;
+
+        if (!currentDivisionPart || !currentExerciseName) {
+            return (
+                <div className="p-4 text-center">
+                    <p>Treino Concluído ou sem exercícios para a divisão {selectedDivisionType}.</p>
+                    <button onClick={handleFinishWorkout} className="mt-4 bg-green-500 text-white py-2 px-4 rounded-xl">
+                        Concluir Treino
+                    </button>
+                </div>
+            );
+        }
+
+        const isLastExerciseInPart = currentExerciseIndex === totalExercises - 1;
+        const isLastDivision = currentDivisionIndex === totalDivisions - 1;
+
+
+        return (
+            <div className="p-4 space-y-6">
+                <div className="bg-gray-100 p-4 rounded-xl shadow-inner space-y-2">
+                    <h3 className="text-xl font-bold text-gray-800">{selectedDivisionType}</h3>
+                    <p className="text-2xl font-extrabold text-blue-600">{currentDivisionPart}</p>
+                    <p className="text-3xl font-black text-gray-900">{currentExerciseName}</p>
+                </div>
+                
+                <div className="grid grid-cols-2 gap-4">
+                    <div className="bg-white p-3 rounded-xl shadow-md border-l-4 border-red-500">
+                        <label className="block text-sm font-medium text-gray-500">Série Atual</label>
+                        <p className="text-3xl font-black text-red-500">{currentSeriesNum}</p>
+                        <p className="text-xs text-gray-400">({currentSeriesCount} séries já completadas)</p>
+                    </div>
+                    <div className="bg-white p-3 rounded-xl shadow-md border-l-4 border-purple-500">
+                        <label className="block text-sm font-medium text-gray-500">Próximo Exercício</label>
+                        <p className="text-lg font-semibold text-purple-600 truncate">
+                            {isLastExerciseInPart && isLastDivision ? 'CONCLUIR' : (selectedExercises[currentDivisionPart][currentExerciseIndex + 1] || allDivisions[currentDivisionIndex + 1]?.split(' - ')[1] || '---')}
+                        </p>
+                    </div>
+                </div>
+
+                <div className="space-y-4 bg-white p-5 rounded-xl shadow-lg">
+                    <h4 className="text-xl font-bold mb-3 text-gray-800">Detalhes da Série</h4>
+                    <div className="flex justify-between items-center space-x-4">
+                        <div className="flex-1">
+                            <label className="block text-sm font-medium text-gray-700">Repetições</label>
+                            <input
+                                type="number"
+                                value={currentReps}
+                                onChange={(e) => setCurrentReps(e.target.value)}
+                                min="1"
+                                className="w-full mt-1 p-3 border-2 border-gray-300 rounded-xl text-2xl font-bold text-center"
+                            />
+                        </div>
+                        <div className="flex-1">
+                            <label className="block text-sm font-medium text-gray-700">Peso (kg)</label>
+                            <input
+                                type="number"
+                                value={currentWeight}
+                                onChange={(e) => setCurrentWeight(e.target.value)}
+                                min="0"
+                                step="0.5"
+                                className="w-full mt-1 p-3 border-2 border-gray-300 rounded-xl text-2xl font-bold text-center"
+                            />
+                        </div>
+                    </div>
+
+                    <button
+                        onClick={handleNextSeries}
+                        className="w-full bg-blue-600 hover:bg-blue-700 text-white font-extrabold py-3 rounded-xl shadow-xl transition duration-200 text-lg flex items-center justify-center"
+                    >
+                        <CheckCircle className="w-5 h-5 mr-2" /> Concluir Série {currentSeriesNum}
+                    </button>
+                </div>
+                
+                {/* Controles de Navegação */}
+                <div className="grid grid-cols-2 gap-3">
+                    <button
+                        onClick={handleNextExercise}
+                        className="bg-purple-500 hover:bg-purple-600 text-white font-semibold py-3 rounded-xl transition duration-200 text-sm shadow-md flex items-center justify-center"
+                    >
+                        <ChevronRight className="w-4 h-4 mr-1" /> Próximo Exercício
+                    </button>
+                    <button
+                        onClick={handleNextDivision}
+                        className="bg-indigo-500 hover:bg-indigo-600 text-white font-semibold py-3 rounded-xl transition duration-200 text-sm shadow-md flex items-center justify-center"
+                    >
+                        <ChevronRight className="w-4 h-4 mr-1" /> Próxima Divisão
+                    </button>
+                </div>
+
+                <button
+                    onClick={handleFinishWorkout}
+                    disabled={loading}
+                    className="w-full bg-green-700 disabled:bg-green-400 hover:bg-green-800 text-white font-bold py-3 rounded-xl shadow-lg transition duration-200 flex items-center justify-center mt-4"
+                >
+                    <CheckCircle className="w-5 h-5 mr-2" /> {loading ? 'Finalizando...' : 'Concluir Treino'}
+                </button>
+            </div>
+        );
+    };
+
+    // --- TELA 4: HISTÓRICO ---
+    const renderHistory = () => (
+        <div className="p-4 space-y-4">
+            <h2 className="text-2xl font-semibold text-gray-800 mb-6 flex items-center"><LayoutList className="w-6 h-6 mr-2"/> Histórico de Treinos</h2>
+            
+            {history.length === 0 ? (
+                <div className="text-center p-8 bg-white rounded-xl shadow-lg">
+                    <p className="text-gray-500 italic">Nenhum treino encontrado. Comece a treinar para registrar seu histórico!</p>
+                </div>
+            ) : (
+                <ul className="space-y-3">
+                    {history.map(workout => (
+                        <li key={workout.id} className="bg-white p-4 rounded-xl shadow-md flex justify-between items-center hover:bg-gray-50 transition">
+                            <div className="flex-1">
+                                <p className="font-bold text-lg text-gray-800">{workout.divisionType}</p>
+                                <p className="text-sm text-gray-500">{workout.date}</p>
+                            </div>
+                            <button
+                                onClick={() => {
+                                    setCurrentHistoryWorkout(workout);
+                                    setScreen('history_detail');
+                                }}
+                                className="text-blue-600 hover:text-blue-800 font-semibold flex items-center"
+                            >
+                                Detalhes <ChevronRight className="w-4 h-4 ml-1" />
+                            </button>
+                        </li>
+                    ))}
+                </ul>
+            )}
+            <button onClick={() => setScreen('division_selection')} className="w-full mt-6 bg-gray-200 hover:bg-gray-300 text-gray-800 font-semibold py-3 rounded-xl flex items-center justify-center">
+                <Play className="w-5 h-5 mr-2" /> Novo Treino
+            </button>
+        </div>
+    );
+
+    // --- TELA 5: DETALHES DO HISTÓRICO ---
+    const renderHistoryDetail = () => {
+        if (!currentHistoryWorkout) {
+            setScreen('history');
+            return null;
+        }
+
+        const report = formatWorkoutReport(currentHistoryWorkout);
+
+        return (
+            <div className="p-4 space-y-4">
+                <button
+                    onClick={() => setScreen('history')}
+                    className="flex items-center text-blue-600 hover:text-blue-800 mb-4 font-medium"
+                >
+                    <CornerUpLeft className="w-4 h-4 mr-2" /> Voltar ao Histórico
+                </button>
+                
+                <h2 className="text-2xl font-bold text-gray-800">Treino {currentHistoryWorkout.divisionType} em {currentHistoryWorkout.date}</h2>
+
+                <div className="bg-white p-4 rounded-xl shadow-lg">
+                    <h3 className="text-xl font-semibold mb-3 border-b pb-2">Resumo da Execução</h3>
+                    <pre className="text-sm whitespace-pre-wrap font-mono bg-gray-50 p-3 rounded-lg border border-gray-200">
+                        {report}
+                    </pre>
+                </div>
+
+                <button
+                    onClick={() => openShareModal(currentHistoryWorkout)}
+                    className="w-full bg-teal-500 hover:bg-teal-600 text-white font-bold py-3 rounded-xl shadow-lg transition duration-200 flex items-center justify-center text-lg"
+                >
+                    <Share2 className="w-5 h-5 mr-2" /> Compartilhar Relatório
+                </button>
+            </div>
+        );
+    };
+
+
+    // --- RENDERIZAÇÃO PRINCIPAL ---
+    let content;
+    let headerTitle = "Diário de Treino Inteligente";
+
+    switch (screen) {
+        case 'division_selection':
+            content = renderDivisionSelection();
+            break;
+        case 'exercise_setup':
+            headerTitle = `Configuração: ${selectedDivisionType}`;
+            content = renderExerciseSetup();
+            break;
+        case 'workout_execution':
+            headerTitle = `Treinando: ${selectedDivisionType}`;
+            content = renderWorkoutExecution();
+            break;
+        case 'history':
+            headerTitle = "Histórico de Treinos";
+            content = renderHistory();
+            break;
+        case 'history_detail':
+            headerTitle = "Detalhes do Treino";
+            content = renderHistoryDetail();
+            break;
+        default:
+            content = <p className="p-4 text-center text-red-500">Erro: Tela desconhecida.</p>;
+    }
+
+    return (
+        <div className="min-h-screen bg-gray-50 font-sans antialiased">
+            {renderModal()}
+            {renderHeader(headerTitle)}
+            <main className="pb-8 max-w-lg mx-auto">
+                {content}
+            </main>
+        </div>
+    );
+};
+
+export default App;
